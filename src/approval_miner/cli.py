@@ -131,6 +131,7 @@ def _propose(args: argparse.Namespace) -> int:
     if old:
         for r, call in policy.contradicted(old, calls, now):
             r["status"] = "proposed"
+            old["withdrawn"] = [*{*old.get("withdrawn", []), r["rule"]}]
             print(f"no longer accepted: {r['rule']}\n  you later refused: {_line(call.summary(), 90)}")
             print("  Run `apply --write` to take it out of your settings.\n")
         existing = tuple(Rule.parse(r) for r in policy.active(old, now, "allow"))

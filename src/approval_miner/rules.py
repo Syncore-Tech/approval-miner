@@ -86,8 +86,9 @@ def units(call: Call) -> tuple[str, list[str]] | None:
         return ("Bash", parts) if parts else None
     if call.tool in EDIT_TOOLS or call.tool == "Read":
         path = str(i.get("file_path") or i.get("notebook_path") or "")
-        if not path.startswith("/"):
+        if not path or not posixpath.isabs(posixpath.join(call.cwd, path)):
             return None
+        path = posixpath.join(call.cwd, path)
         return ("Read" if call.tool == "Read" else "Edit"), [posixpath.normpath(path)]
     if call.tool == "WebFetch":
         try:
@@ -124,7 +125,7 @@ _SURE_TO_PROMPT = {
     |git merge|git pull|git fetch|npm ci|npm install|npm test|npm run|npm publish|pnpm install|pnpm test
     |pnpm run|yarn install|yarn test|yarn run|cargo build|cargo test|cargo run|go build|go test|go run
     |docker run|docker build|docker push|docker exec|kubectl apply|kubectl delete|terraform apply
-    |terraform destroy""".split("|")
+    |terraform destroy|npx|gh pr create|docker compose up""".split("|")
 }
 
 
@@ -134,11 +135,15 @@ def may_allow(call: Call, allow: list[Rule]) -> list[Rule]:
     Used for calls a person refused, so every doubt counts as "it could": Claude
     Code knows more read-only commands and strips more wrappers than we do.
     """
+    if call.tool in ("Read", "Grep", "Glob", "LS"):
+        path = str(call.input.get("file_path") or call.input.get("path") or ".")
+        return _path_rules([posixpath.normpath(posixpath.join(call.cwd, path))], allow)
     if call.tool != "Bash":
         return cover(call, allow) or []
     command = str(call.input.get("command", ""))
+    # Read and Edit rules also decide about files a shell command names.
+    used = _path_rules(shell.paths(command, call.cwd), allow)
     parts = shell.split(command)
-    used: list[Rule] = []
     for part in parts or shell.fragments(command):
         variants = shell.forms(part)
         hits = [r for r in allow if any(r.matches("Bash", v) for v in variants)]
@@ -148,11 +153,23 @@ def may_allow(call: Call, allow: list[Rule]) -> list[Rule]:
     return used
 
 
+def _path_rules(paths: list[str], allow: list[Rule]) -> list[Rule]:
+    def touches(rule: Rule, path: str) -> bool:
+        spec = rule.spec[1:]
+        folder = spec[:-2] if spec.endswith("/**") else ""
+        if path.endswith("*"):
+            start = path[:-1]
+            return spec.startswith(start) or bool(folder) and start.startswith(folder)
+        return _path(spec, path) or path.rstrip("/") + "/" == folder
+
+    return [r for r in allow if r.tool in ("Edit", "Read") and any(touches(r, p) for p in paths)]
+
+
 def _sure_to_prompt(part: str) -> bool:
     toks = shell.tokens(part)
     if any(t in ("--help", "-h", "--version", "--dry-run") for t in toks):
         return False
-    return any(tuple(toks[:n]) in _SURE_TO_PROMPT for n in (1, 2))
+    return any(tuple(toks[:n]) in _SURE_TO_PROMPT for n in (1, 2, 3))
 
 
 def cover(call: Call, allow: list[Rule]) -> list[Rule] | None:

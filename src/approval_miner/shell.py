@@ -8,6 +8,7 @@ counted as covered by one.
 
 from __future__ import annotations
 
+import posixpath
 import re
 import shlex
 
@@ -107,6 +108,8 @@ def _strip_wrappers(part: str) -> str:
 
 
 _REDIRECT = re.compile(r"(?:\d|&)?(?:<<<|<<-?|<>|>>|>\||[<>])&?[ \t]*[^\s;|&<>()]*")
+# A body after a quoted delimiter is plain text: nothing in it is expanded or run.
+_LITERAL_HEREDOC = re.compile(r"(<<-?[ \t]*(['\"])(\w+)\2[^\n]*\n).*?^[ \t]*\3\b", re.S | re.M)
 _SEPARATORS = re.compile(r"&&|\|\||\|&|[;|&\n`(){}]")
 _WRAPPERS = frozenset(
     """time timeout nice nohup stdbuf command builtin noglob nocorrect xargs env exec setsid flock ionice
@@ -120,7 +123,7 @@ def fragments(command: str) -> list[str]:
     The opposite of ``split``: it never gives up, ignores quoting, and returns
     too much rather than too little. Used only to find out what a refusal covers.
     """
-    text = command.replace("\\\n", " ")
+    text = _LITERAL_HEREDOC.sub(r"\1", command.replace("\\\n", " "))
     pieces = [text]
     for version in (text, _REDIRECT.sub(" ", text), text.replace("#", "\n")):
         pieces += _SEPARATORS.split(version)
@@ -130,7 +133,10 @@ def fragments(command: str) -> list[str]:
 def forms(simple: str) -> list[str]:
     """``simple`` with leading words dropped that a permission check may ignore."""
     out = []
-    for text in (simple, _REDIRECT.sub(" ", simple), simple.split("#", 1)[0]):
+    versions = [simple, _REDIRECT.sub(" ", simple), simple.split("#", 1)[0]]
+    # The same words, written with other spacing or quoting.
+    versions += [" ".join(v.split()) for v in versions] + [" ".join(tokens(v)) for v in versions]
+    for text in versions:
         text = text.strip()
         while text and text not in out:
             out.append(text)
@@ -144,3 +150,26 @@ def forms(simple: str) -> list[str]:
                 break
             text = text[len(first) :].strip()
     return out
+
+
+def paths(command: str, cwd: str) -> list[str]:
+    """Every absolute path the words of ``command`` could stand for.
+
+    A word with an expansion is cut there and ends in ``*``.
+    """
+    words = [w for w in re.split(r"[\s<>;|&()`\"'=,]+", command) if w] + tokens(command)
+    bases = [cwd]
+    for before, word in zip(words, words[1:], strict=False):
+        if before in ("cd", "pushd", "-C"):
+            bases += [posixpath.join(b, posixpath.expanduser(word)) for b in bases]
+        if len(bases) > 16:
+            break
+    out = []
+    for word in dict.fromkeys(words):
+        literal = re.split(r"[*?\[{$]", posixpath.expanduser(word), maxsplit=1)[0]
+        for base in bases:
+            full = posixpath.normpath(posixpath.join(base, literal))
+            if literal.endswith("/") and full != "/":
+                full += "/"
+            out.append(full if len(literal) == len(posixpath.expanduser(word)) else full + "*")
+    return list(dict.fromkeys(out))

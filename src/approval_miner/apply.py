@@ -8,6 +8,7 @@ from datetime import datetime
 from pathlib import Path
 
 from . import shell
+from .model import parse_time
 from .policy import active, expired
 from .rules import Rule
 
@@ -40,7 +41,18 @@ def ledger_path(settings: Path) -> Path:
 
 def read_ledger(settings: Path) -> list[dict]:
     path = ledger_path(settings)
-    return json.loads(path.read_text(encoding="utf-8"))["rules"] if path.exists() else []
+    if not path.exists():
+        return []
+    data = json.loads(path.read_text(encoding="utf-8"))
+    rules = data.get("rules") if isinstance(data, dict) else None
+    if not isinstance(rules, list) or not all(
+        isinstance(e, dict)
+        and all(isinstance(e.get(k), str) for k in ("effect", "rule", "project"))
+        and parse_time(e.get("expires"))
+        for e in rules
+    ):
+        raise ValueError(f"{path} is damaged; fix it, or delete it and remove old rules by hand")
+    return rules
 
 
 def plan(
@@ -54,6 +66,7 @@ def plan(
     settings = copy.deepcopy(settings)
     perms = settings.setdefault("permissions", {})
     project = policy["project"]
+    withdrawn = policy.get("withdrawn", [])
     expires = {(r["effect"], r["rule"]): r["expires"] for r in policy["rules"]}
     changes, new_ledger = [], []
     for effect in ("allow", "ask"):
@@ -64,7 +77,7 @@ def plan(
         gone = {
             rule
             for rule, e in ours.items()
-            if rule not in want and (e["project"] == project or expired(e, now))
+            if rule not in want and (e["project"] == project or rule in withdrawn or expired(e, now))
         }
         keep = [r for r in have if r not in gone]
         add = [r for r in dict.fromkeys(want) if r not in keep]

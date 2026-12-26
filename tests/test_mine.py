@@ -217,3 +217,82 @@ def test_a_project_inside_a_dot_folder_still_works():
     assert [str(c.rule) for c in mine(calls, "/home/me/.wt/app").candidates] == [
         "Edit(//home/me/.wt/app/src/**)"
     ]
+
+
+EDITS = [f"{PROJECT}/src/api/{n}.py" for n in "abc"]
+
+
+@pytest.mark.parametrize(
+    "command", ["npm  test d", "npm\ttest d", '"npm" test d', "\\npm test d", "npm 'test' d"]
+)
+def test_refusals_match_whatever_the_spacing_or_quoting(command):
+    assert not rules(approved("Bash", *NPM_TEST) + [refused("Bash", command)])
+
+
+@pytest.mark.parametrize(
+    "tool, target",
+    [
+        ("Bash", "echo hi > src/api/x.py"),
+        ("Bash", "echo hi >>src/api/x.py"),
+        ("Bash", "cd src && echo hi > api/x.py"),
+        ("Bash", "cd src/api && ls > l"),
+        ("Bash", "echo hi | tee 'src/api/x.py'"),
+        ("Bash", "echo hi > src/*/x.py"),
+        ("Bash", "echo hi > src/$D/x.py"),
+        ("Bash", f"echo hi > {PROJECT}/src/api/x.py"),
+        ("Write", "src/api/z.py"),
+    ],
+)
+def test_refused_writes_block_the_edit_rule(tool, target):
+    calls = approved("Edit", *EDITS)
+    assert list(rules(calls)) == ["Edit(//work/app/src/api/**)"]
+    assert not rules(calls + [refused(tool, target)])
+
+
+@pytest.mark.parametrize("command", ["echo hi > docs/x.py", "git push origin src/api", "echo src/apix"])
+def test_other_refusals_leave_the_edit_rule(command):
+    assert rules(approved("Edit", *EDITS) + [refused("Bash", command)])
+
+
+@pytest.mark.parametrize("command", ["cat /etc/hostname", "head -1 < /etc/hostname", "sort /etc/host*"])
+def test_refused_shell_reads_block_the_read_rule(command):
+    calls = approved("Read", *["/etc/hostname"] * 3)
+    assert list(rules(calls)) == ["Read(//etc/hostname)"]
+    assert not rules(calls + [refused("Bash", command)])
+
+
+def test_words_in_a_commit_message_do_not_block():
+    commit = "git commit -m \"$(cat <<'EOF'\nFix\n\nnpm test passes\nEOF\n)\""
+    assert list(rules(approved("Bash", *NPM_TEST) + [refused("Bash", commit)])) == ["Bash(npm test *)"]
+    unquoted = commit.replace("'EOF'", "EOF")
+    assert not rules(approved("Bash", *NPM_TEST) + [refused("Bash", unquoted)])
+
+
+@pytest.mark.parametrize(
+    "prefix", ["bundle exec", "pipx run", "hatch run", "doppler run", "cross-env", "gtimeout 5"]
+)
+def test_command_runners_get_no_wildcard(prefix):
+    assert not rules(approved("Bash", *[f"{prefix} {v}" for v in "abc"]))
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "gh repo delete x --yes",
+        "gcloud sql instances delete x",
+        "docker volume rm x",
+        "docker system prune -af",
+        "git stash clear",
+        "aws s3api delete-bucket x",
+        "bundle exec rm -rf x",
+    ],
+)
+def test_nested_destructive_verbs(command):
+    assert not rules(approved("Bash", *[command] * 5))
+
+
+@pytest.mark.parametrize(
+    "command", ['eslint "src/{a,b}.ts"', "python -u train.py", "node --test", "npm run clean"]
+)
+def test_ordinary_commands_still_get_exact_rules(command):
+    assert list(rules(approved("Bash", *[command] * 3))) == [f"Bash({command})"]

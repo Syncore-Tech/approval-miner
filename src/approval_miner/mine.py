@@ -22,7 +22,9 @@ _NEVER = frozenset(
 _RUNNERS = frozenset(
     """time timeout nice nohup stdbuf command builtin noglob nocorrect xargs env setsid flock ionice watch
     busybox toybox script parallel strace ltrace caffeinate chroot nsenter unshare tmux screen direnv devbox
-    mise chrt taskset faketime unbuffer proxychains""".split()
+    mise chrt taskset faketime unbuffer proxychains gtimeout gnice gstdbuf gnohup genv gxargs sshpass
+    cross-env dotenv doppler op aws-vault chronic entr fakeroot firejail bwrap systemd-run xvfb-run rlwrap
+    nix-shell""".split()
 )
 _SHELL = re.compile(r"^(?:ba|z|da|a|k|mk|pdk|c|tc|fi|xon|el|nu|pw)?sh$|^(?:elvish|nu|powershell|cmd)$")
 _INTERPRETERS = frozenset(
@@ -33,6 +35,9 @@ _DESTRUCTIVE = frozenset(
     """publish unpublish delete destroy drop purge prune apply terminate clean clear filter-branch filter-repo
     config update-ref reflog restore uninstall login token""".split()
 )
+# For these the verb comes later: gh repo delete, docker volume rm.
+_NESTED_VERBS = frozenset("docker podman kubectl helm gh glab aws gcloud az brew".split())
+_RUN_WORDS = frozenset(("exec", "run", "x"))
 _PLAIN_NAME = re.compile(r"^[\w./+-]+$")
 _PLAIN_REF = re.compile(r"^[\w./][\w./-]*$")
 _GIT_FORCE = re.compile(
@@ -52,7 +57,7 @@ _WILDCARD_OK = {
 _SCRIPT_RUNNERS = {("npm", "run"), ("pnpm", "run"), ("yarn", "run"), ("bun", "run")}
 # The arguments decide what these do, so a wildcard would allow almost anything.
 _EXACT_ONLY = _INTERPRETERS | frozenset(
-    """git npm pnpm yarn bun npx bunx pip pip3 uv uvx poetry cargo go docker podman kubectl helm
+    """git npm pnpm yarn bun npx bunx pipx pip pip3 uv uvx poetry cargo go docker podman kubectl helm
     gh glab aws gcloud az terraform make just gcc clang cc
     curl wget scp rsync nc find sed awk tee mv cp ln tar unzip open brew apt apt-get psql mysql
     sqlite""".split()
@@ -206,17 +211,29 @@ def _program(word: str) -> str:
 def _proposable(part: str) -> bool:
     toks = shell.tokens(part)
     # Expansions can turn into any command or argument.
-    if not toks or any(c in part for c in "${}") or not _PLAIN_NAME.match(toks[0]):
+    if not toks or _expands(part) or not _PLAIN_NAME.match(toks[0]):
         return False
     name, args = _program(toks[0]), toks[1:]
     if name in _NEVER or name in _RUNNERS or _SHELL.match(name) or name.startswith("mkfs"):
         return False
     if args and args[0] in _DESTRUCTIVE or "publish" in args:
         return False
+    if name in _NESTED_VERBS and any(
+        a in _DESTRUCTIVE or a == "rm" or a.startswith(("delete-", "terminate-")) for a in args[:4]
+    ):
+        return False
+    if (
+        args
+        and args[0] in _RUN_WORDS
+        and any(a.rsplit("/", 1)[-1] in ("rm", "sudo", "sh", "bash") for a in args)
+    ):
+        return False
     if any(a.startswith(("/dev/stdin", "/dev/fd", "/proc/")) for a in args):
         return False
     if name in _INTERPRETERS:
         # Without a script it runs whatever is piped into it.
+        if args and args[0] in ("-u", "-B", "-O", "--test"):
+            return args[0] == "--test" or (len(args) > 1 and not args[1].startswith("-"))
         return bool(args) and (
             not args[0].startswith("-") or (args[0] in ("-c", "-e", "-m") and len(args) > 1)
         )
@@ -226,13 +243,19 @@ def _proposable(part: str) -> bool:
     if name in _EXACT_ONLY and name in _HAS_SUBCOMMANDS and args and args[0].startswith("-"):
         return args[0] in ("--version", "--help")
     if name == "git" and args:
-        if any(_GIT_FORCE.match(a) for a in args) or "stash" == args[0] and "drop" in args:
+        if any(_GIT_FORCE.match(a) for a in args) or (args[0] == "stash" and {"drop", "clear"} & set(args)):
             return False
         if args[0] == "push":
             return all(a in ("-u", "--set-upstream") or _PLAIN_REF.match(a) for a in args[1:])
         if args[0] == "checkout" and ("--" in args or "." in args):
             return False
     return True
+
+
+def _expands(part: str) -> bool:
+    """True if the shell could turn ``part`` into other words than it shows."""
+    unquoted = re.sub(r"'[^']*'", "", part)
+    return "$" in unquoted or bool(re.search(r"[{}]", re.sub(r'"[^"]*"', "", unquoted)))
 
 
 def _prefix(toks: list[str]) -> tuple[str, str]:
@@ -245,6 +268,8 @@ def _prefix(toks: list[str]) -> tuple[str, str]:
         if tuple(toks[:2]) == ("git", "commit"):
             return "git commit", "broad"  # it would also allow --no-verify
         return "", ""
+    if len(toks) > 1 and toks[1] in _RUN_WORDS:
+        return "", ""  # bundle exec, hatch run: runs any command
     if len(toks) > 1 and toks[1].replace("-", "").isalpha() and not toks[1].startswith("-"):
         return " ".join(toks[:2]), "broad"
     return toks[0], "broad"

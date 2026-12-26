@@ -101,7 +101,7 @@ def merge(old: dict | None, new: dict, now: datetime) -> dict:
         if r["status"] == "rejected" or (r["status"] == "accepted" and not expired(r, now))
     }
     fresh = [r for r in new["rules"] if (r["effect"], r["rule"]) not in kept]
-    return {**new, "rules": list(kept.values()) + fresh}
+    return {**new, "rules": list(kept.values()) + fresh, "withdrawn": old.get("withdrawn", [])}
 
 
 def expired(rule: dict, now: datetime) -> bool:

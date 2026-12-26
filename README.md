@@ -66,13 +66,15 @@ rules are skipped rather than silently widened.
 - If you only ever approved one form of a command, you get that exact command. A wildcard
   needs at least two forms.
 - A refusal beats any number of approvals. Proposed rules, together with the ones you already
-  accepted here, are checked against every refusal in the period you look at (`--days`). When a
-  refused command is too complex to understand, any rule that might match part of it is dropped.
+  accepted here, are checked against every refusal in the period you look at (`--days`). When it
+  is not certain that a refused command would still prompt, every rule that might match part of it
+  is dropped. Refusing `npm test && ./deploy.sh` can therefore cost you `npm test *`.
   Rules you wrote in your settings yourself are not part of this check.
 - Commands whose arguments decide what they do (`git push`, `python`, `curl`, `docker run`,
   `npm install`) only get exact rules.
 - `rm`, `sudo`, `ssh`, shells, force pushes, `publish`, `delete` and similar are not proposed,
-  nor is anything behind a wrapper such as `nice` or `env`. This is a list of known names, so it
+  nor is anything behind a wrapper such as `nice` or `env`. `bundle exec`, `hatch run` and similar
+  only get exact rules. This is a list of known names, so it
   cannot be complete. Read each rule before you accept it.
 - File rules cover an area such as `src/api/**`. Dotfiles, keys, credentials, `Jenkinsfile`,
   `CLAUDE.md` and similar files are not proposed.

@@ -174,3 +174,28 @@ def test_settings_of_the_wrong_shape_are_refused(repo, text):
     (repo / ".claude/settings.local.json").write_text(text)
     assert main(["apply", "--write"]) == 2
     assert (repo / ".claude/settings.local.json").read_text() == text
+
+
+@pytest.mark.parametrize("extra", [[], ["--all-projects"]])
+def test_a_withdrawn_rule_goes_even_if_the_project_name_changed(repo, tmp_path, monkeypatch, extra):
+    main(["propose"])
+    answer(monkeypatch, "a")
+    main(["review"])
+    main(["apply", "--write"])
+    ledger = repo / ".claude/settings.local.approval-miner.json"
+    if not extra:
+        ledger.write_text(ledger.read_text().replace(str(repo), "/old/name"))
+    later = call("Bash", "npm test x", "refused", days_ago=-1)
+    write_jsonl(tmp_path / "claude/projects/p/later.jsonl", claude_rows([later], repo))
+    main(["propose", *extra])
+    main(["propose", *extra])  # a second look must not forget the withdrawal
+    main(["apply", "--write"])
+    assert "Bash(npm test *)" not in settings()["permissions"]["allow"]
+
+
+@pytest.mark.parametrize("text", ["[]", '{"rules": null}', '{"rules": [{"rule": "x"}]}'])
+def test_a_damaged_ledger_is_reported(repo, text):
+    main(["propose"])
+    (repo / ".claude").mkdir()
+    (repo / ".claude/settings.local.approval-miner.json").write_text(text)
+    assert main(["apply", "--write"]) == 2
