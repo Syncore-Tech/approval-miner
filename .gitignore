@@ -6,3 +6,4 @@ dist/
 .ruff_cache/
 # Holds examples of your commands and local paths.
 approval-policy.json
+*.approval-miner.json

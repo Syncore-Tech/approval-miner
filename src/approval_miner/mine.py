@@ -3,35 +3,46 @@
 from __future__ import annotations
 
 import posixpath
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
 
 from . import shell
 from .model import APPROVED, REFUSED, Call, has_secret
-from .rules import Rule, cover, never_prompts, units
+from .rules import Rule, may_allow, never_prompts, units
 
-# Never proposed, however often they were approved.
+# Never proposed, however often they were approved. No such list can be complete;
+# it is here to stop the obvious ones, and a person reviews the rest.
 _NEVER = frozenset(
-    """rm rmdir shred dd mkfs sudo su doas eval exec source . xargs env kill pkill killall
-    shutdown reboot chmod chown bash sh zsh dash fish ksh ssh crontab launchctl
-    systemctl security""".split()
+    """rm rmdir unlink shred dd mkfs sudo su doas pkexec runuser eval exec source . kill pkill killall
+    shutdown reboot halt chmod chown chgrp ssh crontab at batch launchctl systemctl security
+    truncate""".split()
 )
-_NEVER_ARGS = {
-    ("git", "clean"),
-    ("git", "filter-branch"),
-    ("git", "config"),
-    ("npm", "publish"),
-    ("terraform", "apply"),
-    ("terraform", "destroy"),
-    ("kubectl", "delete"),
-}
-_FORCE = {"--force", "-f", "--force-with-lease", "--hard", "--no-verify", "--delete", "--mirror"}
+# These run another command, which would escape the checks on its name.
+_RUNNERS = frozenset(
+    """time timeout nice nohup stdbuf command builtin noglob nocorrect xargs env setsid flock ionice watch
+    busybox toybox script parallel strace ltrace caffeinate chroot nsenter unshare tmux screen direnv devbox
+    mise chrt taskset faketime unbuffer proxychains""".split()
+)
+_SHELL = re.compile(r"^(?:ba|z|da|a|k|mk|pdk|c|tc|fi|xon|el|nu|pw)?sh$|^(?:elvish|nu|powershell|cmd)$")
+_INTERPRETERS = frozenset(
+    "python pypy node nodejs deno bun ruby perl php lua luajit Rscript julia osascript tclsh awk gawk".split()
+)
+# As a word right after the program, for any program.
+_DESTRUCTIVE = frozenset(
+    """publish unpublish delete destroy drop purge prune apply terminate clean clear filter-branch filter-repo
+    config update-ref reflog restore uninstall login token""".split()
+)
+_PLAIN_NAME = re.compile(r"^[\w./+-]+$")
+_PLAIN_REF = re.compile(r"^[\w./][\w./-]*$")
+_GIT_FORCE = re.compile(
+    r"^(?:-[a-zA-Z]*[fD][a-zA-Z]*|--force.*|--hard|--no-verify|--discard-changes|--output.*)$"
+)
 
 # Only these get a wildcard without a "broad" label. The key is the literal prefix.
 _WILDCARD_OK = {
     tuple(p.split())
-    for p in """git add|git commit|git status|git log|git diff|git show|git blame|git switch
-    |npm test|pnpm test|yarn test|cargo build|cargo test|cargo check|cargo clippy|cargo fmt
+    for p in """git add|npm test|pnpm test|yarn test|cargo build|cargo test|cargo check|cargo clippy|cargo fmt
     |go build|go test|go vet|docker ps|docker images|docker logs|docker inspect
     |docker compose ps|docker compose logs|kubectl get|kubectl describe|kubectl logs
     |gh pr view|gh pr list|gh pr diff|gh pr checks|gh issue view|gh issue list|gh run view
@@ -40,13 +51,22 @@ _WILDCARD_OK = {
 }
 _SCRIPT_RUNNERS = {("npm", "run"), ("pnpm", "run"), ("yarn", "run"), ("bun", "run")}
 # The arguments decide what these do, so a wildcard would allow almost anything.
-_EXACT_ONLY = frozenset(
+_EXACT_ONLY = _INTERPRETERS | frozenset(
     """git npm pnpm yarn bun npx bunx pip pip3 uv uvx poetry cargo go docker podman kubectl helm
-    gh glab aws gcloud az terraform make just python python3 node deno ruby perl php lua osascript
+    gh glab aws gcloud az terraform make just gcc clang cc
     curl wget scp rsync nc find sed awk tee mv cp ln tar unzip open brew apt apt-get psql mysql
-    sqlite3 direnv devbox mise watch setsid flock ionice nice stdbuf command builtin""".split()
+    sqlite""".split()
 )
-_SENSITIVE_PARTS = frozenset(".git .claude .codex .ssh .aws .gnupg .github .husky .vscode .idea".split())
+_HAS_SUBCOMMANDS = frozenset(
+    """git npm pnpm yarn pip uv poetry cargo go docker podman kubectl helm gh glab aws gcloud az
+    terraform brew apt apt-get""".split()
+)
+# Besides these, anything whose name or folder starts with a dot.
+_SENSITIVE_FILE = re.compile(
+    r"^(?:Jenkinsfile|CLAUDE\.md|AGENTS\.md|id_[a-z0-9]+(?:\.pub)?|.*\.(?:env|pem|key|p12|pfx|keystore)"
+    r"|.*(?:credential|secret).*)$",
+    re.I,
+)
 
 
 @dataclass
@@ -67,7 +87,14 @@ class Result:
     vetoed: list[tuple[Rule, Call]]
 
 
-def mine(calls: list[Call], project: str = "", min_count: int = 3, min_sessions: int = 2) -> Result:
+def mine(
+    calls: list[Call],
+    project: str = "",
+    min_count: int = 3,
+    min_sessions: int = 2,
+    existing: tuple[Rule, ...] = (),
+) -> Result:
+    """``existing`` are rules already in force, which new ones must not combine badly with."""
     approved = [c for c in calls if c.decision == APPROVED]
     refused = [c for c in calls if c.decision == REFUSED]
     vetoed: list[tuple[Rule, Call]] = []
@@ -84,7 +111,7 @@ def mine(calls: list[Call], project: str = "", min_count: int = 3, min_sessions:
             continue
         tool, parts = found
         for part in dict.fromkeys(parts):
-            for pool, made in ((exact, _exact(tool, part)), (wide, _wide(tool, part, project))):
+            for pool, made in ((exact, _exact(tool, part, project)), (wide, _wide(tool, part, project))):
                 if made is None:
                     continue
                 rule, risk = made
@@ -112,9 +139,12 @@ def mine(calls: list[Call], project: str = "", min_count: int = 3, min_sessions:
         else:
             chosen.append(cand)
 
+    chosen = [c for c in chosen if c.rule not in existing]
     # Rules can be fine alone and still add up to something that was refused.
     for call in refused:
-        while used := cover(call, [c.rule for c in chosen]):
+        while used := may_allow(call, [*existing, *(c.rule for c in chosen)]):
+            if not any(c.rule in used for c in chosen):
+                break  # the existing rules do this by themselves
             weakest = min((c for c in chosen if c.rule in used), key=lambda c: len(c.calls))
             chosen.remove(weakest)
             vetoed.append((weakest.rule, call))
@@ -125,29 +155,20 @@ def mine(calls: list[Call], project: str = "", min_count: int = 3, min_sessions:
 
 
 def _refused_by_itself(rule: Rule, refused: list[Call]) -> Call | None:
-    for call in refused:
-        found = units(call)
-        if not found:
-            continue
-        tool, parts = found
-        if tool == "Bash":
-            parts = [p for p in parts if not never_prompts(p)] or parts
-        if parts and all(rule.matches(tool, p) for p in parts):
-            return call
-    return None
+    return next((call for call in refused if may_allow(call, [rule])), None)
 
 
-def _exact(tool: str, part: str) -> tuple[Rule, str] | None:
+def _exact(tool: str, part: str, project: str) -> tuple[Rule, str] | None:
     if tool == "Bash":
         # "*" is always a wildcard in a rule and brackets end one, so a command
         # that contains them cannot be written down exactly.
         if never_prompts(part) or len(part) > 200 or any(c in part for c in "*()\\\n"):
             return None
-        if has_secret(part) or not _proposable(shell.tokens(part)):
+        if has_secret(part) or not _proposable(part):
             return None
         return Rule("Bash", part), "narrow"
     if tool in ("Edit", "Read"):
-        if _sensitive(part) or any(c in part for c in "*?[]()!\\"):
+        if _sensitive(part, project) or any(c in part for c in "*?[]()!\\"):
             return None
         return Rule(tool, "/" + part), "narrow"
     if tool.startswith("mcp__"):
@@ -158,7 +179,7 @@ def _exact(tool: str, part: str) -> tuple[Rule, str] | None:
 def _wide(tool: str, part: str, project: str) -> tuple[Rule, str] | None:
     if tool == "Bash":
         toks = shell.tokens(part)
-        if never_prompts(part) or not _proposable(toks):
+        if never_prompts(part) or not _proposable(part):
             return None
         prefix, risk = _prefix(toks)
         # The rule is matched against the raw text, so quoting must not hide in it.
@@ -168,7 +189,7 @@ def _wide(tool: str, part: str, project: str) -> tuple[Rule, str] | None:
     if tool in ("Edit", "Read") and project and part.startswith(project.rstrip("/") + "/"):
         rel = posixpath.relpath(part, project)
         top = posixpath.dirname(rel)
-        if not top or _sensitive(part) or any(c in top for c in "*?[]()!\\"):
+        if not top or _sensitive(part, project) or any(c in project + top for c in "*?[]()!\\"):
             return None
         # Two levels keeps a rule about one area of the code, not the whole tree.
         area = "/".join(top.split("/")[:2])
@@ -176,17 +197,42 @@ def _wide(tool: str, part: str, project: str) -> tuple[Rule, str] | None:
     return None
 
 
-def _proposable(toks: list[str]) -> bool:
-    if not toks:
+def _program(word: str) -> str:
+    """``/usr/bin/python3.11`` -> ``python``."""
+    name = word.rsplit("/", 1)[-1]
+    return re.sub(r"[-.\d]+$", "", name) or name
+
+
+def _proposable(part: str) -> bool:
+    toks = shell.tokens(part)
+    # Expansions can turn into any command or argument.
+    if not toks or any(c in part for c in "${}") or not _PLAIN_NAME.match(toks[0]):
         return False
-    name = toks[0].rsplit("/", 1)[-1]
-    if name in _NEVER or tuple(toks[:2]) in _NEVER_ARGS:
+    name, args = _program(toks[0]), toks[1:]
+    if name in _NEVER or name in _RUNNERS or _SHELL.match(name) or name.startswith("mkfs"):
         return False
-    if name in ("python", "python3", "node", "ruby", "perl", "php") and (len(toks) == 1 or toks[1] == "-"):
-        return False  # runs whatever is piped into it
-    if name == "find" and any(t in ("-exec", "-execdir", "-delete", "-ok") for t in toks):
+    if args and args[0] in _DESTRUCTIVE or "publish" in args:
         return False
-    return not (name == "git" and _FORCE & set(toks))
+    if any(a.startswith(("/dev/stdin", "/dev/fd", "/proc/")) for a in args):
+        return False
+    if name in _INTERPRETERS:
+        # Without a script it runs whatever is piped into it.
+        return bool(args) and (
+            not args[0].startswith("-") or (args[0] in ("-c", "-e", "-m") and len(args) > 1)
+        )
+    if name == "find" and any(a.startswith(("-exec", "-delete", "-ok", "-fprint")) for a in args):
+        return False
+    # An option before the subcommand hides it: git -C . clean, kubectl -n prod delete.
+    if name in _EXACT_ONLY and name in _HAS_SUBCOMMANDS and args and args[0].startswith("-"):
+        return args[0] in ("--version", "--help")
+    if name == "git" and args:
+        if any(_GIT_FORCE.match(a) for a in args) or "stash" == args[0] and "drop" in args:
+            return False
+        if args[0] == "push":
+            return all(a in ("-u", "--set-upstream") or _PLAIN_REF.match(a) for a in args[1:])
+        if args[0] == "checkout" and ("--" in args or "." in args):
+            return False
+    return True
 
 
 def _prefix(toks: list[str]) -> tuple[str, str]:
@@ -195,16 +241,20 @@ def _prefix(toks: list[str]) -> tuple[str, str]:
             return " ".join(toks[:n]), "pattern"
     if len(toks) > 2 and tuple(toks[:2]) in _SCRIPT_RUNNERS and not toks[2].startswith("-"):
         return " ".join(toks[:3]), "pattern"
-    if toks[0].rsplit("/", 1)[-1] in _EXACT_ONLY:
+    if _program(toks[0]) in _EXACT_ONLY:
+        if tuple(toks[:2]) == ("git", "commit"):
+            return "git commit", "broad"  # it would also allow --no-verify
         return "", ""
     if len(toks) > 1 and toks[1].replace("-", "").isalpha() and not toks[1].startswith("-"):
         return " ".join(toks[:2]), "broad"
     return toks[0], "broad"
 
 
-def _sensitive(path: str) -> bool:
-    parts = path.split("/")
-    return bool(_SENSITIVE_PARTS & set(parts)) or parts[-1].startswith((".env", ".bash", ".zsh", ".npmrc"))
+def _sensitive(path: str, project: str) -> bool:
+    root = project.rstrip("/") + "/"
+    # The project itself may live in a dot folder; only what is inside it counts.
+    parts = (path[len(root) :] if project and path.startswith(root) else path).split("/")
+    return any(p.startswith(".") for p in parts) or bool(_SENSITIVE_FILE.match(parts[-1]))
 
 
 def _ask(refused: list[Call], approved: list[Call]) -> list[Candidate]:

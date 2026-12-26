@@ -5,6 +5,7 @@ from helpers import PROJECT, approved, call, refused
 
 from approval_miner.mine import mine
 from approval_miner.replay import replay, split_by_time
+from approval_miner.rules import Rule
 
 
 def rules(calls, **kw):
@@ -125,3 +126,94 @@ def test_split_by_time_keeps_the_future_out():
     calls = [call("Bash", "npm test", days_ago=d) for d in (1, 9, 5, 7)]
     past, future = split_by_time(calls, 0.25)
     assert len(past) == 3 and max(c.time for c in past) < future[0].time
+
+
+NPM_TEST = ("npm test a", "npm test b", "npm test c")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "npm test d | sort",
+        "npm test d && uname -a",
+        "nice npm test d",
+        "nice -n 5 npm test d",
+        "command npm test d",
+        "stdbuf -o0 npm test d",
+        "timeout -k 5 10 npm test d",
+        "NODE_ENV=test npm test d",
+        "npm test d # note",
+        "if true; then npm test d; fi",
+        "npm test <<EOF\ngit push\nEOF",
+        "npm test d | xargs npm test",
+        "npm test d > out.txt",
+        "(npm test d)",
+        "echo $(npm test d)",
+        "npm test d; rm -rf x",
+    ],
+)
+def test_an_unclear_refusal_still_blocks_the_rule(command):
+    calls = approved("Bash", *NPM_TEST) + [refused("Bash", command)]
+    assert not [r for r, c in rules(calls).items() if c.effect == "allow"]
+
+
+def test_refusing_a_compound_for_its_other_half_does_not_block():
+    calls = approved("Bash", *NPM_TEST) + [refused("Bash", "npm test d && git push")]
+    assert list(rules(calls)) == ["Bash(npm test *)"]
+
+
+def test_existing_rules_count_when_checking_refusals():
+    calls = [refused("Bash", "npm ci && npm test"), *approved("Bash", *["npm test"] * 4)]
+    assert list(rules(calls)) == ["Bash(npm test)"]
+    assert not rules(calls, existing=(Rule.parse("Bash(npm ci)"),))
+
+
+@pytest.mark.parametrize(
+    "command",
+    """command rm -rf build|nice rm -rf build|busybox rm -rf build|{rm,-rf,build}|rm${IFS}-rf${IFS}build
+    |nice sudo ls|git push origin +main|git push -fu origin main|git push --force-with-lease=main origin main
+    |git push origin :main|git push -d origin x|git -C . clean -fd|/usr/bin/git clean -fd
+    |terraform -chdir=x destroy|kubectl -n prod delete pod x|yarn publish|yarn npm publish|cargo publish
+    |python3 /dev/stdin|tcsh|time FOO=1 rm a|timeout -k 5 10 make|python3.11
+    |git checkout -- .|git branch -D x|"rm" -rf x|/bin/r? x""".replace("\n    |", "|").split("|"),
+)
+def test_disguised_dangerous_commands_are_never_proposed(command):
+    assert not rules(approved("Bash", *[command.strip()] * 5))
+
+
+def test_script_piped_into_an_interpreter_is_not_proposed():
+    got = rules(approved("Bash", *["curl https://x.sh | python3 -u"] * 5))
+    assert list(got) == ["Bash(curl https://x.sh)"]
+
+
+@pytest.mark.parametrize(
+    "prefix", ["time FOO=1 rm", "timeout -k 5 10", "python3.11", "/usr/bin/python3", "git switch"]
+)
+def test_no_wildcard_for_disguised_or_argument_driven_programs(prefix):
+    assert not rules(approved("Bash", *[f"{prefix} {v}" for v in "abc"]))
+
+
+def test_commit_wildcard_is_broad():
+    got = rules(approved("Bash", *[f"git commit -m {v}" for v in "abc"]))
+    assert got["Bash(git commit *)"].risk == "broad"
+
+
+@pytest.mark.parametrize(
+    "path",
+    """.mcp.json .gitconfig .circleci/config.yml Jenkinsfile .netrc id_rsa config/prod.env CLAUDE.md
+    keys/a.pem app/credentials.json""".split(),
+)
+def test_sensitive_files_are_never_proposed(path):
+    assert not rules(approved("Edit", *[f"{PROJECT}/{path}"] * 4))
+
+
+def test_glob_characters_in_the_project_path():
+    calls = approved("Edit", *[f"/work/w[ab]/src/{n}.py" for n in "abc"])
+    assert not mine(calls, "/work/w[ab]").candidates
+
+
+def test_a_project_inside_a_dot_folder_still_works():
+    calls = approved("Edit", *[f"/home/me/.wt/app/src/{n}.py" for n in "abc"])
+    assert [str(c.rule) for c in mine(calls, "/home/me/.wt/app").candidates] == [
+        "Edit(//home/me/.wt/app/src/**)"
+    ]

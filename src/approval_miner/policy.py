@@ -9,9 +9,9 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 from .mine import Candidate
-from .model import parse_time
+from .model import REFUSED, Call, parse_time
 from .replay import Report
-from .rules import Rule
+from .rules import Rule, may_allow
 
 VERSION = 1
 STATUSES = ("proposed", "accepted", "rejected")
@@ -71,6 +71,26 @@ def entry(cand: Candidate, report: Report, now: datetime, ttl_days: int) -> dict
     return out
 
 
+def contradicted(policy: dict, calls: list[Call], now: datetime) -> list[tuple[dict, Call]]:
+    """Accepted rules that could allow something refused after they were accepted."""
+    rules = [
+        r
+        for r in policy["rules"]
+        if r["status"] == "accepted" and r["effect"] == "allow" and not expired(r, now)
+    ]
+    out: list[tuple[dict, Call]] = []
+    for call in calls:
+        if call.decision != REFUSED:
+            continue
+        used = may_allow(call, [Rule.parse(r["rule"]) for r in rules])
+        for r in rules:
+            since = parse_time(r.get("accepted"))
+            if Rule.parse(r["rule"]) in used and (since is None or call.time > since):
+                if all(r is not seen for seen, _ in out):
+                    out.append((r, call))
+    return out
+
+
 def merge(old: dict | None, new: dict, now: datetime) -> dict:
     """Keep every verdict a person already gave; an expired one is asked again."""
     if old is None:
@@ -81,7 +101,7 @@ def merge(old: dict | None, new: dict, now: datetime) -> dict:
         if r["status"] == "rejected" or (r["status"] == "accepted" and not expired(r, now))
     }
     fresh = [r for r in new["rules"] if (r["effect"], r["rule"]) not in kept]
-    return {**new, "rules": list(kept.values()) + fresh, "managed": old.get("managed", [])}
+    return {**new, "rules": list(kept.values()) + fresh}
 
 
 def expired(rule: dict, now: datetime) -> bool:

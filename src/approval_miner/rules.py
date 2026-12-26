@@ -117,8 +117,49 @@ def never_prompts(command: str) -> bool:
     return toks[0] in _READ_ONLY
 
 
+# Certain to prompt unless a rule allows them, whatever mode or version is used.
+_SURE_TO_PROMPT = {
+    tuple(p.split())
+    for p in """sudo|curl|wget|ssh|scp|make|pytest|git push|git commit|git reset|git clean|git rebase
+    |git merge|git pull|git fetch|npm ci|npm install|npm test|npm run|npm publish|pnpm install|pnpm test
+    |pnpm run|yarn install|yarn test|yarn run|cargo build|cargo test|cargo run|go build|go test|go run
+    |docker run|docker build|docker push|docker exec|kubectl apply|kubectl delete|terraform apply
+    |terraform destroy""".split("|")
+}
+
+
+def may_allow(call: Call, allow: list[Rule]) -> list[Rule]:
+    """The rules that could, together, let ``call`` run unasked. Empty if none can.
+
+    Used for calls a person refused, so every doubt counts as "it could": Claude
+    Code knows more read-only commands and strips more wrappers than we do.
+    """
+    if call.tool != "Bash":
+        return cover(call, allow) or []
+    command = str(call.input.get("command", ""))
+    parts = shell.split(command)
+    used: list[Rule] = []
+    for part in parts or shell.fragments(command):
+        variants = shell.forms(part)
+        hits = [r for r in allow if any(r.matches("Bash", v) for v in variants)]
+        if parts and not hits and _sure_to_prompt(part):
+            return []
+        used += [r for r in hits if r not in used]
+    return used
+
+
+def _sure_to_prompt(part: str) -> bool:
+    toks = shell.tokens(part)
+    if any(t in ("--help", "-h", "--version", "--dry-run") for t in toks):
+        return False
+    return any(tuple(toks[:n]) in _SURE_TO_PROMPT for n in (1, 2))
+
+
 def cover(call: Call, allow: list[Rule]) -> list[Rule] | None:
-    """The rules that together would let ``call`` run unasked, or None."""
+    """The rules that together would let ``call`` run unasked, or None.
+
+    Strict: used to count prompts saved, so a doubt counts as "it would not".
+    """
     found = units(call)
     if not found:
         return None

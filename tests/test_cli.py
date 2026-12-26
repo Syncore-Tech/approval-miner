@@ -1,7 +1,7 @@
 import json
 
 import pytest
-from helpers import approved, claude_rows, refused, write_jsonl
+from helpers import approved, call, claude_rows, refused, write_jsonl
 
 from approval_miner.cli import main
 
@@ -115,6 +115,8 @@ def test_codex_output_skips_exact_rules_and_foreign_files(repo, monkeypatch, cap
     assert main(["apply", "--codex-rules", "x.rules", "--write"]) == 0
     text = (repo / "x.rules").read_text()
     assert 'prefix_rule(pattern=["npm", "test"], decision="allow")' in text and "python" not in text
+    save({**data, "project": "/other"})  # another project must not replace these rules
+    assert main(["apply", "--codex-rules", "x.rules", "--write"]) == 2
     (repo / "x.rules").write_text("# mine")
     assert main(["apply", "--codex-rules", "x.rules", "--write"]) == 2
 
@@ -125,3 +127,50 @@ def test_broken_settings_are_left_alone(repo, monkeypatch):
     (repo / ".claude/settings.local.json").write_text("{ // comment\n}")
     assert main(["apply", "--write"]) == 2
     assert (repo / ".claude/settings.local.json").read_text() == "{ // comment\n}"
+
+
+def test_rules_expire_after_the_policy_is_gone_or_the_project_moved(repo, monkeypatch):
+    for change in ("deleted", "moved"):
+        main(["propose"])
+        answer(monkeypatch, "a")
+        main(["review"])
+        main(["apply", "--write"])
+        assert settings()["permissions"]["allow"] == ["Bash(npm test *)"]
+        data = policy()
+        if change == "moved":
+            ledger = repo / ".claude/settings.local.approval-miner.json"
+            ledger.write_text(
+                json.dumps({"rules": [{**json.loads(ledger.read_text())["rules"][0], "expires": LONG_AGO}]})
+            )
+            data["project"] = "/new/place"
+        save({**data, "rules": []})
+        main(["apply", "--write"])
+        assert settings()["permissions"]["allow"] == []
+        (repo / "approval-policy.json").unlink()
+
+
+def test_a_later_refusal_suspends_an_accepted_rule(repo, tmp_path, monkeypatch, capsys):
+    main(["propose"])
+    answer(monkeypatch, "a")
+    main(["review"])
+    main(["apply", "--write"])
+    main(["propose"])
+    assert policy()["rules"][0]["status"] == "accepted"  # older refusals do not undo a verdict
+    later = call("Bash", "npm test x | sort", "refused", days_ago=-1)
+    write_jsonl(tmp_path / "claude/projects/p/later.jsonl", claude_rows([later], repo))
+    capsys.readouterr()
+    main(["propose"])
+    assert "no longer accepted: Bash(npm test *)" in capsys.readouterr().out
+    main(["apply", "--write"])
+    assert "Bash(npm test *)" not in settings()["permissions"]["allow"]
+
+
+@pytest.mark.parametrize(
+    "text", ['{"permissions": null}', '{"permissions": []}', '{"permissions": {"allow": "abc"}}', "[]"]
+)
+def test_settings_of_the_wrong_shape_are_refused(repo, text):
+    main(["propose"])
+    (repo / ".claude").mkdir()
+    (repo / ".claude/settings.local.json").write_text(text)
+    assert main(["apply", "--write"]) == 2
+    assert (repo / ".claude/settings.local.json").read_text() == text

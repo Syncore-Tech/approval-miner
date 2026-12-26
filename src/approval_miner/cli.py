@@ -10,7 +10,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from . import __version__, claude_log, codex_log, policy
-from .apply import codex_rules, plan, read_settings
+from .apply import CODEX_HEADER, codex_rules, ledger_path, plan, read_ledger, read_settings
 from .mine import mine
 from .model import ALWAYS, APPROVED, AUTO, REFUSED, UNKNOWN, Call, redact
 from .replay import replay, split_by_time
@@ -126,16 +126,22 @@ def _scan(args: argparse.Namespace) -> int:
 
 def _propose(args: argparse.Namespace) -> int:
     calls, now = _load(args), _now()
-    result = mine(calls, _project(args), args.min_count, args.min_sessions)
-    allow = [c.rule for c in result.candidates if c.effect == "allow"]
-    report = replay(calls, allow)
     old = policy.load(args.policy) if args.policy.exists() else None
+    existing: tuple[Rule, ...] = ()
+    if old:
+        for r, call in policy.contradicted(old, calls, now):
+            r["status"] = "proposed"
+            print(f"no longer accepted: {r['rule']}\n  you later refused: {_line(call.summary(), 90)}")
+            print("  Run `apply --write` to take it out of your settings.\n")
+        existing = tuple(Rule.parse(r) for r in policy.active(old, now, "allow"))
+    result = mine(calls, _project(args), args.min_count, args.min_sessions, existing)
+    allow = [c.rule for c in result.candidates if c.effect == "allow"]
+    report = replay(calls, [*existing, *allow])
     new = {
         "version": policy.VERSION,
         "generated": now.isoformat(timespec="seconds"),
         "project": _project(args) or "*",
         "rules": [policy.entry(c, report, now, args.ttl) for c in result.candidates],
-        "managed": [],
     }
     merged = policy.merge(old, new, now)
     policy.write_json(args.policy, merged)
@@ -192,6 +198,7 @@ def _review(args: argparse.Namespace) -> int:
             break
         if answer != "s":
             r["status"] = "accepted" if answer == "a" else "rejected"
+            r["accepted"] = _now().isoformat(timespec="seconds") if answer == "a" else None
             policy.write_json(args.policy, data)  # each verdict survives a later Ctrl-C
     counts = Counter(r["status"] for r in data["rules"])
     print(f"\n{counts['accepted']} accepted, {counts['rejected']} rejected, {counts['proposed']} still open")
@@ -228,7 +235,7 @@ def _print_report(report) -> int:
     for rule, n in sorted(report.used.items(), key=lambda x: -x[1]):
         print(f"  {n:5}  {rule}")
     if report.wrongly_allowed:
-        print(f"\nThese rules would have allowed {len(report.wrongly_allowed)} calls you refused:")
+        print(f"\nThese rules could have allowed {len(report.wrongly_allowed)} calls you refused:")
         for c in report.wrongly_allowed:
             print(f"  {_line(c.summary(), 100)}")
         return 1
@@ -244,14 +251,17 @@ def _apply(args: argparse.Namespace) -> int:
         for rule in skipped:
             print(f"# skipped, Codex cannot express it: {rule}", file=sys.stderr)
         if args.write:
-            marker = text.splitlines()[0]
-            if args.codex_rules.exists() and not args.codex_rules.read_text().startswith(marker):
-                raise ValueError(f"{args.codex_rules} was not made by approval-miner; choose another file")
+            if args.codex_rules.exists():
+                first = args.codex_rules.read_text(encoding="utf-8").split("\n", 1)[0]
+                if first != CODEX_HEADER + data["project"]:
+                    raise ValueError(
+                        f"{args.codex_rules} holds other rules ({first[:80]}); choose another file"
+                    )
             args.codex_rules.parent.mkdir(parents=True, exist_ok=True)
             args.codex_rules.write_text(text, encoding="utf-8")
         return 0
-    target = str(args.settings.resolve())
-    settings, managed, changes = plan(data, read_settings(args.settings), target, now)
+    before = read_ledger(args.settings)
+    settings, ledger, changes = plan(data, read_settings(args.settings), before, now)
     print("\n".join(changes) if changes else "Settings already match the policy.")
     if not args.write:
         if changes:
@@ -259,7 +269,8 @@ def _apply(args: argparse.Namespace) -> int:
         return 0
     # The ledger goes first: if the second write fails, a rule is listed as ours
     # but absent, which is harmless. The reverse would leave one that never expires.
-    policy.write_json(args.policy, {**data, "managed": managed})
+    if ledger != before:
+        policy.write_json(ledger_path(args.settings), {"rules": ledger})
     if changes:
         policy.write_json(args.settings, settings)
     return 0

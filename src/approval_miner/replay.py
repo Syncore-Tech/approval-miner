@@ -5,14 +5,14 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 from .model import REFUSED, Call
-from .rules import Rule, cover
+from .rules import Rule, cover, may_allow
 
 
 @dataclass
 class Report:
     prompts: int = 0
     skipped: int = 0
-    # Refused by a person, yet these rules would have let it run.
+    # Refused by a person, yet these rules could have let it run.
     wrongly_allowed: list[Call] = field(default_factory=list)
     used: dict[Rule, int] = field(default_factory=dict)
 
@@ -27,11 +27,12 @@ def replay(calls: list[Call], allow: list[Rule]) -> Report:
         if not call.prompted:
             continue
         report.prompts += 1
+        if call.decision == REFUSED:
+            if may_allow(call, allow):
+                report.wrongly_allowed.append(call)
+            continue
         used = cover(call, allow)
         if used is None:
-            continue
-        if call.decision == REFUSED:
-            report.wrongly_allowed.append(call)
             continue
         report.skipped += 1
         for rule in used:
