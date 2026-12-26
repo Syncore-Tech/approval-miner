@@ -89,7 +89,7 @@ def units(call: Call) -> tuple[str, list[str]] | None:
         if not path or not posixpath.isabs(posixpath.join(call.cwd, path)):
             return None
         path = posixpath.join(call.cwd, path)
-        return ("Read" if call.tool == "Read" else "Edit"), [posixpath.normpath(path)]
+        return ("Read" if call.tool == "Read" else "Edit"), [shell.normalize(path)]
     if call.tool == "WebFetch":
         try:
             host = urlsplit(str(i.get("url", ""))).hostname
@@ -137,7 +137,7 @@ def may_allow(call: Call, allow: list[Rule]) -> list[Rule]:
     """
     if call.tool in ("Read", "Grep", "Glob", "LS"):
         path = str(call.input.get("file_path") or call.input.get("path") or ".")
-        return _path_rules([posixpath.normpath(posixpath.join(call.cwd, path))], allow)
+        return _path_rules([shell.normalize(posixpath.join(call.cwd, path))], allow)
     if call.tool != "Bash":
         return cover(call, allow) or []
     command = str(call.input.get("command", ""))

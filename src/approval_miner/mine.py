@@ -14,8 +14,8 @@ from .rules import Rule, may_allow, never_prompts, units
 # Never proposed, however often they were approved. No such list can be complete;
 # it is here to stop the obvious ones, and a person reviews the rest.
 _NEVER = frozenset(
-    """rm rmdir unlink shred dd mkfs sudo su doas pkexec runuser eval exec source . kill pkill killall
-    shutdown reboot halt chmod chown chgrp ssh crontab at batch launchctl systemctl security
+    """rm rmdir rimraf unlink shred dd mkfs sudo gsudo su doas pkexec runuser eval exec source . kill pkill
+    killall shutdown reboot halt chmod chown chgrp ssh crontab at batch launchctl systemctl security
     truncate""".split()
 )
 # These run another command, which would escape the checks on its name.
@@ -37,7 +37,7 @@ _DESTRUCTIVE = frozenset(
 )
 # For these the verb comes later: gh repo delete, docker volume rm.
 _NESTED_VERBS = frozenset("docker podman kubectl helm gh glab aws gcloud az brew".split())
-_RUN_WORDS = frozenset(("exec", "run", "x"))
+_RUN_WORDS = frozenset("exec run x dlx ssh shell develop".split())
 _PLAIN_NAME = re.compile(r"^[\w./+-]+$")
 _PLAIN_REF = re.compile(r"^[\w./][\w./-]*$")
 _GIT_FORCE = re.compile(
@@ -225,10 +225,13 @@ def _proposable(part: str) -> bool:
     if (
         args
         and args[0] in _RUN_WORDS
-        and any(a.rsplit("/", 1)[-1] in ("rm", "sudo", "sh", "bash") for a in args)
+        and any(a.rsplit("/", 1)[-1] in ("rm", "rimraf", "sudo", "sh", "bash") for a in args)
     ):
         return False
     if any(a.startswith(("/dev/stdin", "/dev/fd", "/proc/")) for a in args):
+        return False
+    # Reads its program from a pipe.
+    if name in _EXACT_ONLY and args[-1:] == ["-"] or name in ("psql", "mysql", "sqlite") and not args:
         return False
     if name in _INTERPRETERS:
         # Without a script it runs whatever is piped into it.

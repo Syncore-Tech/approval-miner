@@ -241,6 +241,12 @@ def test_refusals_match_whatever_the_spacing_or_quoting(command):
         ("Bash", "echo hi > src/$D/x.py"),
         ("Bash", f"echo hi > {PROJECT}/src/api/x.py"),
         ("Write", "src/api/z.py"),
+        ("Write", "//work/app/src/api/z.py"),
+        ("Bash", 'echo hi >"src/api/my file.py"'),
+        ("Bash", "echo hi >'src/api/a b.py'"),
+        ("Bash", 'echo hi >"src"/api/x.py'),
+        ("Bash", "echo hi > $F"),
+        ("Bash", 'cat x | tee "$F"'),
     ],
 )
 def test_refused_writes_block_the_edit_rule(tool, target):
@@ -249,12 +255,34 @@ def test_refused_writes_block_the_edit_rule(tool, target):
     assert not rules(calls + [refused(tool, target)])
 
 
-@pytest.mark.parametrize("command", ["echo hi > docs/x.py", "git push origin src/api", "echo src/apix"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "echo hi > docs/x.py",
+        "git push origin src/api",
+        "echo src/apix",
+        "echo $HOME",
+        "kill $(lsof -ti:3000)",
+        'git push origin "$(git branch --show-current)"',
+        'FOO=1 ./deploy.sh "$ENV"',
+        "git commit -m \"$(cat <<'EOF'\nEdit src/api/a.py\nEOF\n)\"",
+    ],
+)
 def test_other_refusals_leave_the_edit_rule(command):
     assert rules(approved("Edit", *EDITS) + [refused("Bash", command)])
 
 
-@pytest.mark.parametrize("command", ["cat /etc/hostname", "head -1 < /etc/hostname", "sort /etc/host*"])
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat /etc/hostname",
+        "head -1 < /etc/hostname",
+        "sort /etc/host*",
+        "cat //etc/hostname",
+        "cat $F",
+        "cat $(echo x)",
+    ],
+)
 def test_refused_shell_reads_block_the_read_rule(command):
     calls = approved("Read", *["/etc/hostname"] * 3)
     assert list(rules(calls)) == ["Read(//etc/hostname)"]
@@ -296,3 +324,23 @@ def test_nested_destructive_verbs(command):
 )
 def test_ordinary_commands_still_get_exact_rules(command):
     assert list(rules(approved("Bash", *[command] * 3))) == [f"Bash({command})"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<'EOF'\nfoo \\\nEOF\nnpm test d\ncat <<'EOF'\nx\nEOF",
+        "cat <<<'ls'\nnpm test d\nls",
+        "# <<'ls'\nnpm test d\nls",
+        "echo \"<<'ls'\"\nnpm test d\nls",
+        "git commit -m \"$(cat <<'EOF'\nx\nEOF\n)\" && npm test d",
+        'if true; then "npm" test "a;b"; fi',
+    ],
+)
+def test_heredocs_and_quotes_cannot_hide_a_refused_command(command):
+    assert not rules(approved("Bash", *NPM_TEST) + [refused("Bash", command)])
+
+
+@pytest.mark.parametrize("command", ["deno run -", "uv run -", "psql", "pnpm dlx rimraf x", "gsudo ls"])
+def test_programs_that_run_their_input(command):
+    assert not rules(approved("Bash", *[command] * 5))

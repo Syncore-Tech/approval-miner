@@ -108,8 +108,13 @@ def _strip_wrappers(part: str) -> str:
 
 
 _REDIRECT = re.compile(r"(?:\d|&)?(?:<<<|<<-?|<>|>>|>\||[<>])&?[ \t]*[^\s;|&<>()]*")
-# A body after a quoted delimiter is plain text: nothing in it is expanded or run.
-_LITERAL_HEREDOC = re.compile(r"(<<-?[ \t]*(['\"])(\w+)\2[^\n]*\n).*?^[ \t]*\3\b", re.S | re.M)
+# The usual way to pass a long message: "$(cat <<'EOF' ... EOF)". Its body is plain
+# text. Other heredocs are left alone, since cutting too much would hide commands.
+_MESSAGE = re.compile(r"""(?<=[ =]")\$\(cat <<'(\w+)'\n.*?^\1\n[ \t]*\)(?=")""", re.S | re.M)
+# Commands whose arguments are files, so that ``cat $F`` could be any file.
+_TAKES_FILES = frozenset(
+    "cat head tail sort uniq grep rg wc diff cmp ls stat du file less more nl cut tee sed awk find".split()
+)
 _SEPARATORS = re.compile(r"&&|\|\||\|&|[;|&\n`(){}]")
 _WRAPPERS = frozenset(
     """time timeout nice nohup stdbuf command builtin noglob nocorrect xargs env exec setsid flock ionice
@@ -123,7 +128,7 @@ def fragments(command: str) -> list[str]:
     The opposite of ``split``: it never gives up, ignores quoting, and returns
     too much rather than too little. Used only to find out what a refusal covers.
     """
-    text = _LITERAL_HEREDOC.sub(r"\1", command.replace("\\\n", " "))
+    text = _MESSAGE.sub("", command).replace("\\\n", " ")
     pieces = [text]
     for version in (text, _REDIRECT.sub(" ", text), text.replace("#", "\n")):
         pieces += _SEPARATORS.split(version)
@@ -136,6 +141,7 @@ def forms(simple: str) -> list[str]:
     versions = [simple, _REDIRECT.sub(" ", simple), simple.split("#", 1)[0]]
     # The same words, written with other spacing or quoting.
     versions += [" ".join(v.split()) for v in versions] + [" ".join(tokens(v)) for v in versions]
+    versions.append(" ".join(re.sub(r"[\"'\\]", "", simple).split()))
     for text in versions:
         text = text.strip()
         while text and text not in out:
@@ -157,19 +163,47 @@ def paths(command: str, cwd: str) -> list[str]:
 
     A word with an expansion is cut there and ends in ``*``.
     """
-    words = [w for w in re.split(r"[\s<>;|&()`\"'=,]+", command) if w] + tokens(command)
+    command = _MESSAGE.sub("", command)
+    words = [w for w in re.split(r"[\s<>;|&()`\"'=,]+", command) if w] + _shell_words(command)
     bases = [cwd]
     for before, word in zip(words, words[1:], strict=False):
         if before in ("cd", "pushd", "-C"):
             bases += [posixpath.join(b, posixpath.expanduser(word)) for b in bases]
         if len(bases) > 16:
             break
+    # A word that starts with an expansion says nothing about where it points. It
+    # matters only where a file is expected.
+    any_file = bool(re.search(r"[<>]\s*[\"']?[$*?`]", command)) or any(
+        f.split()[0] in _TAKES_FILES and re.search(r"[$*?]", f) for f in fragments(command)
+    )
     out = []
     for word in dict.fromkeys(words):
-        literal = re.split(r"[*?\[{$]", posixpath.expanduser(word), maxsplit=1)[0]
+        word = posixpath.expanduser(word)
+        literal = re.split(r"[*?\[{$]", word, maxsplit=1)[0]
+        if not literal:
+            if any_file and word:
+                out.append("/*")  # could be anywhere
+            continue
         for base in bases:
-            full = posixpath.normpath(posixpath.join(base, literal))
+            full = normalize(posixpath.join(base, literal))
             if literal.endswith("/") and full != "/":
                 full += "/"
-            out.append(full if len(literal) == len(posixpath.expanduser(word)) else full + "*")
+            out.append(full if literal == word else full + "*")
     return list(dict.fromkeys(out))
+
+
+def normalize(path: str) -> str:
+    """Like ``normpath``, which would keep a double slash at the start."""
+    return re.sub(r"^/+", "/", posixpath.normpath(path))
+
+
+def _shell_words(command: str) -> list[str]:
+    lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    words = []
+    try:
+        words.extend(lexer)
+    except ValueError:
+        pass  # an open quote; keep the words before it
+    return words
